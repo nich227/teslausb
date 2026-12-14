@@ -2526,8 +2526,10 @@ conf=/tmp/jm/etc/systemd/journald.conf.d/teslausb.conf
 assert_file "$conf" "a journald drop-in is written"
 assert_grep "^Storage=persistent$" "$conf" "journald is told to persist, not merely to use a directory if present"
 assert_grep "^SystemMaxUse=128M$" "$conf" "capped well below the partition's size"
-assert_grep "^SystemMaxFileSize=16M$" "$conf" "in files small enough to rotate often"
-assert_grep "^SystemMaxFiles=12$" "$conf" "keeping enough of them to reach the boot before an outage"
+assert_grep "^SystemMaxFileSize=2M$" "$conf" "in small files, since every boot after a power cut starts a new one"
+assert_grep "^SystemMaxFiles=60$" "$conf" "and enough of them to reach the boot before an outage"
+assert_eq "$(( $(sed -n 's/^SystemMaxFileSize=\([0-9]*\)M$/\1/p' "$conf") * $(sed -n 's/^SystemMaxFiles=//p' "$conf") <= 128 ))" 1 \
+  "the file count times the file size fits inside the size cap, so neither limit undercuts the other"
 assert_grep "^SyncIntervalSec=60s$" "$conf" "with infrequent syncs, since power drops many times a day"
 assert_grep "^Compress=yes$" "$conf" "and compressed"
 assert_grep "survives a reboot" /tmp/journal.progress "and says what it is doing"

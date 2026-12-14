@@ -151,11 +151,13 @@ function stop_dietpi_hourly_logclear () {
 #
 # The device is chatty (the usb-link watchdog, the AP channel check and archiveloop together
 # fill a journal file in about an hour), and the car reboots the Pi many times a day, so the
-# window that actually matters -- the boot BEFORE an outage -- is easily rotated away. The
-# original 32M/8M kept only about four boots, roughly an hour of real history. The cap is
-# raised to 128M with 16M files and an explicit 12-file limit, which keeps on the order of a
-# day of boots while still leaving well over half of the ~285M /mutable partition free for
-# archiveloop state.
+# window that actually matters -- the boot BEFORE an outage -- is easily rotated away.
+# journald also starts a new file on every boot that follows a power cut, because the old one
+# was never closed, and it grows files in 8M steps, so each of those boots holds 8M of disk
+# however little it logged. With 16M files and a 12-file limit that meant twelve boots, about
+# a day and a half, and the boot before an outage was often gone by the time anyone looked.
+# 2M files under the same 128M cap keep about sixty boots, roughly a week here, while still
+# leaving over half of the ~285M /mutable partition free for archiveloop state.
 function persist_journal_to_mutable () {
   log_progress "Keeping the systemd journal on /mutable so it survives a reboot"
   mkdir -p /mutable/journal /var/log/journal
@@ -168,8 +170,8 @@ function persist_journal_to_mutable () {
 [Journal]
 Storage=persistent
 SystemMaxUse=128M
-SystemMaxFileSize=16M
-SystemMaxFiles=12
+SystemMaxFileSize=2M
+SystemMaxFiles=60
 SyncIntervalSec=60s
 Compress=yes
 EOF
