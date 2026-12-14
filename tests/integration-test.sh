@@ -3049,6 +3049,42 @@ rm -rf /teslausb/teslausb-cam-root /tmp/camseed /tmp/fake_cam_disk.bin
 start_case "the seeding runs when the cam drive is made"
 assert_grep "seed_cam_disk_root" "$REPO/setup/pi/create-backingfiles.sh" "create-backingfiles calls it"
 
+# A smaller CAM_SIZE recreates the cam drive. Its snapshots share the old drive's
+# blocks, so they have to go with it or the space stays in use.
+replace_fns=$(sed -n '/^function log_progress/,/^}/p;/^function closeenough/,/^}/p;/^function image_size_kb/,/^}/p;/^function image_matches_params/,/^}/p;/^function drop_snapshots_of_replaced_cam_drive/,/^}/p;/^function cam_drive_is_being_replaced/,/^}/p' \
+  "$REPO/setup/pi/create-backingfiles.sh")
+# shellcheck disable=SC2034  # read by the eval'd functions
+replacing () {
+  ( CAM_DISK_FILE_NAME=/tmp/rcd/cam_disk.bin CAM_DISK_SIZE="$1"
+    eval "$replace_fns"
+    if cam_drive_is_being_replaced; then echo yes; else echo no; fi )
+}
+rm -rf /tmp/rcd && mkdir -p /tmp/rcd
+
+start_case "a cam drive whose size no longer matches CAM_SIZE is being replaced"
+truncate -s 200M /tmp/rcd/cam_disk.bin
+assert_eq "$(replacing $(( 160 * 1024 )))" yes "200M on disk, 160M asked for"
+assert_eq "$(replacing $(( 200 * 1024 )))" no "the same size is left alone"
+assert_eq "$(replacing 0)" no "a size of 0 deletes the drive, which already removes the snapshots"
+rm -f /tmp/rcd/cam_disk.bin
+assert_eq "$(replacing $(( 160 * 1024 )))" no "and a drive that does not exist yet is simply made"
+
+start_case "replacing it removes the old drive's snapshots"
+mkdir -p /tmp/rcd/snapshots/snap-000001 && : > /tmp/rcd/snapshots/snap-000001/snap.bin
+# shellcheck disable=SC2034  # read by the eval'd functions
+out=$( BACKINGFILES_MOUNTPOINT=/tmp/rcd; eval "$replace_fns"; drop_snapshots_of_replaced_cam_drive )
+assert_no_file /tmp/rcd/snapshots "the snapshots directory is gone"
+assert_grep "removing the snapshots" <(echo "$out") "and it says so"
+# shellcheck disable=SC2034  # read by the eval'd functions
+out=$( BACKINGFILES_MOUNTPOINT=/tmp/rcd; eval "$replace_fns"; drop_snapshots_of_replaced_cam_drive; echo "rc=$?" )
+assert_grep "rc=0" <(echo "$out") "with none left it has nothing to do"
+
+start_case "create-backingfiles drops them after releasing the images and before making the new drive"
+order=$(grep -nE '^release_all_images$|^  drop_snapshots_of_replaced_cam_drive$|^add_drive "cam"' "$REPO/setup/pi/create-backingfiles.sh" | cut -d: -f2 | tr '\n' '|')
+# shellcheck disable=SC2016  # the expected source line, not an expansion
+assert_eq "$order" 'release_all_images|  drop_snapshots_of_replaced_cam_drive|add_drive "cam" "CAM" "$CAM_DISK_SIZE" "$CAM_DISK_FILE_NAME" "$USE_EXFAT"|' "in that order"
+rm -rf /tmp/rcd
+
 # ===========================================================================
 banner "the name the device answers to"
 # ===========================================================================

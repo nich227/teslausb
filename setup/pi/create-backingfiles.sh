@@ -388,9 +388,40 @@ function seed_cam_disk_root () {
   fi
 }
 
+# Snapshots are reflinked copies of the cam drive. When the drive is recreated they are
+# copies of a drive that no longer exists, and they still share its blocks, so the space a
+# smaller CAM_SIZE was meant to free stays in use until manage_free_space works through them,
+# and it always keeps the last one. Everything in them worth keeping has been archived, and
+# RecentClips never are, so they go with the drive they were taken of.
+function drop_snapshots_of_replaced_cam_drive () {
+  local snapdir="$BACKINGFILES_MOUNTPOINT/snapshots"
+  if [ -d "$snapdir" ]
+  then
+    log_progress "removing the snapshots of the cam drive being replaced"
+    rm -rf "$snapdir"
+  fi
+}
+
+# An existing cam drive is replaced when its size no longer matches CAM_SIZE. A size of 0
+# deletes the drive instead, which already takes the snapshots with it further down.
+function cam_drive_is_being_replaced () {
+  [ -e "$CAM_DISK_FILE_NAME" ] && [ "$CAM_DISK_SIZE" -ne 0 ] &&
+    ! image_matches_params "$CAM_DISK_FILE_NAME" "$CAM_DISK_SIZE" &> /dev/null
+}
+
+replacing_cam_drive=false
+if cam_drive_is_being_replaced
+then
+  replacing_cam_drive=true
+fi
+
 # shut down everything that might be using any of the drive images
 release_all_images
 
+if [ "$replacing_cam_drive" = true ]
+then
+  drop_snapshots_of_replaced_cam_drive
+fi
 add_drive "cam" "CAM" "$CAM_DISK_SIZE" "$CAM_DISK_FILE_NAME" "$USE_EXFAT"
 if [ "$CAM_DISK_SIZE" -ne 0 ]
 then
