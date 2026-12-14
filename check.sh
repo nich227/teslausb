@@ -23,6 +23,7 @@ shellcheck --exclude=SC1091 \
            ./run/send-push-message \
            ./run/temperature_monitor \
            ./run/usb-link-watchdog.sh \
+           ./run/storage-watchdog.sh \
            ./run/waitforidle \
            ./tests/usb-link-watchdog-test.sh \
            ./tests/package-install-test.sh \

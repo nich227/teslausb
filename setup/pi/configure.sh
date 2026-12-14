@@ -474,6 +474,49 @@ EOF
   systemctl daemon-reexec
 }
 
+# The hardware watchdog above only proves PID 1 is running, and PID 1 runs from
+# memory. If the SD card stops completing writes, every process that touches it
+# blocks while PID 1 carries on feeding the watchdog, and the Pi stays dark until
+# the car cuts its power. storage-watchdog.sh writes and fsyncs a small file on
+# each persistent filesystem every minute and pings systemd after each round.
+# WatchdogSec turns a missing ping into a reboot. reboot-force still syncs and
+# unmounts what it can, and the hardware watchdog (RebootWatchdogSec) finishes
+# the job if that sync is the thing that hangs.
+function install_storage_watchdog () {
+  local install_path="$1"
+
+  systemctl disable storage-watchdog.service &> /dev/null || true
+
+  if [ "${STORAGE_WATCHDOG:-true}" != "true" ]
+  then
+    log_progress "storage watchdog disabled, skipping"
+    rm -f /lib/systemd/system/storage-watchdog.service "$install_path/storage-watchdog.sh"
+    return 0
+  fi
+
+  log_progress "Installing storage watchdog"
+  copy_script run/storage-watchdog.sh "$install_path"
+
+  cat << EOF > /lib/systemd/system/storage-watchdog.service
+[Unit]
+Description=Reboot if the SD card stops completing writes
+After=backingfiles.mount mutable.mount
+
+[Service]
+Type=simple
+ExecStart=$install_path/storage-watchdog.sh
+NotifyAccess=all
+WatchdogSec=10min
+TimeoutStopSec=30s
+FailureAction=reboot-force
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl enable storage-watchdog.service
+}
+
 function install_archive_scripts () {
   local install_path="$1"
   local archive_module="$2"
@@ -955,4 +998,5 @@ systemctl enable teslausb.service
 
 install_usb_link_watchdog /root/bin
 install_hardware_watchdog
+install_storage_watchdog /root/bin
 install_sentry_keeper /root/bin

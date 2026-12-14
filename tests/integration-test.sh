@@ -2040,6 +2040,147 @@ else ok "PID 1 left alone"
 fi
 
 # ===========================================================================
+banner "installer: install_storage_watchdog"
+# ===========================================================================
+run_sw_installer () {
+  rm -f /tmp/systemctl.calls
+  (
+    set -uo pipefail
+    # shellcheck disable=SC2329
+    log_progress () { echo "log: $*"; }
+    # shellcheck disable=SC2329
+    copy_script () {
+      cp "$REPO/$1" "$2/${1##*/}"
+      chmod +x "$2/${1##*/}"
+    }
+    eval "$(sed -n '/^function install_storage_watchdog/,/^}/p' "$REPO/setup/pi/configure.sh")"
+    install_storage_watchdog /root/bin
+  )
+}
+readonly SW_UNIT=/lib/systemd/system/storage-watchdog.service
+
+start_case "installs the script and a service that reboots when the ping stops"
+rm -f "$SW_UNIT" /root/bin/storage-watchdog.sh
+if ! run_sw_installer > /tmp/sw-installer.log 2>&1
+then not_ok "installer exited non-zero: $(cat /tmp/sw-installer.log)"
+else ok "installer exited 0"
+fi
+assert_file /root/bin/storage-watchdog.sh "script installed into /root/bin"
+if [ -x /root/bin/storage-watchdog.sh ]
+then ok "installed script is executable"
+else not_ok "installed script is not executable"
+fi
+assert_file "$SW_UNIT" "service unit written"
+assert_grep "^ExecStart=/root/bin/storage-watchdog.sh$" "$SW_UNIT" "ExecStart points at the installed path"
+assert_grep "^NotifyAccess=all$" "$SW_UNIT" "the pings from systemd-notify are accepted"
+assert_grep "^WatchdogSec=10min$" "$SW_UNIT" "ten silent minutes count as a hang, well past any honest fsync"
+assert_grep "^FailureAction=reboot-force$" "$SW_UNIT" "and a hang reboots the Pi"
+assert_grep "^WantedBy=multi-user.target$" "$SW_UNIT" "it starts at boot"
+assert_grep "systemctl enable storage-watchdog.service" /tmp/systemctl.calls "and is enabled"
+
+start_case "systemd accepts the generated unit"
+if command -v systemd-analyze > /dev/null
+then
+  out=$(systemd-analyze verify "$SW_UNIT" 2>&1)
+  if grep -q "storage-watchdog" <<< "$out"
+  then not_ok "systemd-analyze complained about our unit: $out"
+  else ok "no complaints about storage-watchdog.service"
+  fi
+else
+  ok "systemd-analyze not present, skipped"
+fi
+
+start_case "STORAGE_WATCHDOG=false disables and removes it"
+STORAGE_WATCHDOG=false run_sw_installer > /tmp/sw-installer-off.log 2>&1
+assert_grep "storage watchdog disabled" /tmp/sw-installer-off.log "says why it skipped"
+assert_no_file "$SW_UNIT" "unit removed"
+assert_no_file /root/bin/storage-watchdog.sh "script removed"
+assert_grep "systemctl disable storage-watchdog.service" /tmp/systemctl.calls "the running service is disabled"
+if grep -q "systemctl enable" /tmp/systemctl.calls
+then not_ok "enabled it anyway"
+else ok "not enabled"
+fi
+run_sw_installer > /dev/null 2>&1
+
+# ===========================================================================
+banner "storage watchdog"
+# ===========================================================================
+# The script is driven with fixture directories and a stand-in for
+# systemd-notify that records each ping. MAX_CYCLES ends the loop.
+cat > "$STUBS/fake-notify" <<'EOF'
+#!/bin/bash
+echo "$*" >> /tmp/sw-notify.calls
+# lets a case repair a probe directory between two rounds
+if [ -n "${SW_FIX_DIR:-}" ]; then mkdir -p "$SW_FIX_DIR"; fi
+EOF
+chmod +x "$STUBS/fake-notify"
+run_storage_watchdog () {
+  rm -f /tmp/sw-notify.calls
+  (
+    # the arguments are NAME=value pairs, which export takes as they are
+    # shellcheck disable=SC2163
+    export NOTIFY_CMD="$STUBS/fake-notify" INTERVAL_SECS=0 "$@"
+    trace_bash /root/bin/storage-watchdog.sh > /tmp/sw.out 2>&1
+  )
+  SW_RC=$?
+}
+
+start_case "healthy storage: a heartbeat lands on every probe directory and systemd is pinged each round"
+rm -rf /tmp/sw && mkdir -p /tmp/sw/a /tmp/sw/b
+run_storage_watchdog PROBE_DIRS="/tmp/sw/a /tmp/sw/b" MAX_CYCLES=2
+assert_eq "$SW_RC" 0 "exits 0 once MAX_CYCLES rounds are done"
+assert_file /tmp/sw/a/.storage-heartbeat "heartbeat written to the first directory"
+assert_file /tmp/sw/b/.storage-heartbeat "and to the second"
+assert_eq "$(grep -cE '^[0-9]+$' /tmp/sw/a/.storage-heartbeat)" 1 "it holds a timestamp"
+assert_eq "$(grep -c 'WATCHDOG=1' /tmp/sw-notify.calls)" 2 "one ping per round"
+assert_eq "$(grep -cE -- '^--pid=[0-9]+ WATCHDOG=1$' /tmp/sw-notify.calls)" 2 \
+  "naming the long-lived shell, since systemd-notify exits before systemd can place it"
+assert_grep "probing /tmp/sw/a /tmp/sw/b every 0s" /tmp/sw.out "says what it watches"
+
+start_case "a write that fails is reported once and the ping still goes, since a reboot would not fix it"
+rm -rf /tmp/sw && mkdir -p /tmp/sw/a
+run_storage_watchdog PROBE_DIRS="/tmp/sw/a /tmp/sw/missing" MAX_CYCLES=3
+assert_eq "$SW_RC" 0 "exits 0"
+assert_eq "$(grep -c 'WATCHDOG=1' /tmp/sw-notify.calls)" 3 "every round is still pinged"
+assert_eq "$(grep -c 'could not write a heartbeat to /tmp/sw/missing' /tmp/sw.out)" 1 \
+  "the failure is reported once, not every minute"
+assert_file /tmp/sw/a/.storage-heartbeat "the healthy directory keeps getting its heartbeat"
+
+start_case "a directory that recovers is reported as recovered"
+rm -rf /tmp/sw
+run_storage_watchdog SW_FIX_DIR=/tmp/sw/late PROBE_DIRS="/tmp/sw/late" MAX_CYCLES=2
+assert_grep "could not write a heartbeat to /tmp/sw/late" /tmp/sw.out "the first round fails"
+assert_grep "/tmp/sw/late accepts writes again" /tmp/sw.out "the second round notices it is back"
+assert_file /tmp/sw/late/.storage-heartbeat "and writes the heartbeat"
+
+start_case "a write that blocks withholds the ping, which is what lets systemd reboot"
+# A FIFO with no reader blocks the write the way a stuck SD card would.
+rm -rf /tmp/sw && mkdir -p /tmp/sw/stuck && mkfifo /tmp/sw/stuck/.storage-heartbeat
+rm -f /tmp/sw-notify.calls
+NOTIFY_CMD="$STUBS/fake-notify" INTERVAL_SECS=0 PROBE_DIRS=/tmp/sw/stuck MAX_CYCLES=1 \
+  timeout 3 bash /root/bin/storage-watchdog.sh > /tmp/sw.out 2>&1
+assert_eq "$?" 124 "the script is still blocked when the timeout ends it"
+assert_no_file /tmp/sw-notify.calls "and it never pinged systemd"
+
+start_case "a ping systemd refuses is reported"
+cat > "$STUBS/refused-notify" <<'EOF'
+#!/bin/bash
+exit 1
+EOF
+chmod +x "$STUBS/refused-notify"
+rm -rf /tmp/sw && mkdir -p /tmp/sw/a
+run_storage_watchdog NOTIFY_CMD="$STUBS/refused-notify" PROBE_DIRS=/tmp/sw/a MAX_CYCLES=1
+assert_grep "could not reach systemd with the watchdog ping" /tmp/sw.out "says so in the journal"
+
+start_case "the defaults watch the two persistent filesystems every minute"
+# shellcheck disable=SC2016  # literal source lines, not expansions
+assert_grep '^readonly PROBE_DIRS="${PROBE_DIRS:-/mutable /backingfiles}"$' /root/bin/storage-watchdog.sh "/mutable and /backingfiles"
+# shellcheck disable=SC2016
+assert_grep '^readonly INTERVAL_SECS="${INTERVAL_SECS:-60}"$' /root/bin/storage-watchdog.sh "once a minute"
+assert_grep "^install_storage_watchdog /root/bin$" "$REPO/setup/pi/configure.sh" "configure.sh installs it"
+rm -rf /tmp/sw /tmp/sw.out /tmp/sw-notify.calls
+
+# ===========================================================================
 banner "watchdog against a real teslausb layout"
 # ===========================================================================
 # Real paths this time: /backingfiles and /mutable actually exist in here, and
