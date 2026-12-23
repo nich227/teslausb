@@ -41,6 +41,9 @@ function remove_cmdline_txt_param() {
 log_progress "Disabling unnecessary service..."
 systemctl disable apt-daily.timer
 systemctl disable apt-daily-upgrade.timer
+# dpkg-db-backup writes to /var/backups, which is on the read-only root, so it can
+# only fail, and its failed unit shows up as a fault on every boot after it ran.
+systemctl disable dpkg-db-backup.timer &> /dev/null || true
 
 # DietPi-RAMlog and teslausb both want to own /var/log as a tmpfs, and DietPi's
 # version cannot survive a read-only root: dietpi-ramlog.service does

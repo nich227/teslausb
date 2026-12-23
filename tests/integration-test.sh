@@ -2976,6 +2976,17 @@ start_case "the readonly script calls it before persisting the journal"
 assert_grep "^stop_dietpi_hourly_logclear$" "$REPO/setup/pi/make-root-fs-readonly.sh" "called at the top level"
 rm -f /tmp/lc.installed /tmp/logclear.progress
 
+start_case "the daily dpkg database backup is switched off, since it writes to the read-only root"
+assert_grep "^systemctl disable dpkg-db-backup.timer" "$REPO/setup/pi/make-root-fs-readonly.sh" "its timer is disabled"
+rm -f /tmp/dpkg-timer.calls
+( # shellcheck disable=SC2329
+  systemctl () { echo "systemctl $*" >> /tmp/dpkg-timer.calls; return 1; }
+  eval "$(grep '^systemctl disable dpkg-db-backup.timer' "$REPO/setup/pi/make-root-fs-readonly.sh")"
+) && DPKG_RC=0 || DPKG_RC=$?
+assert_eq "$DPKG_RC" 0 "a system without that timer does not stop the setup"
+assert_grep "^systemctl disable dpkg-db-backup.timer$" /tmp/dpkg-timer.calls "it asks systemd to disable that timer"
+rm -f /tmp/dpkg-timer.calls
+
 start_case "the swap entry goes with the swap file"
 # Deleting /var/swap while DietPi's fstab still points at it fails local-fs.target.
 assert_grep "swapoff /var/swap" "$REPO/setup/pi/make-root-fs-readonly.sh" "swap is turned off"
