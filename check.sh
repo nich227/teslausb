@@ -24,6 +24,8 @@ shellcheck --exclude=SC1091 \
            ./run/temperature_monitor \
            ./run/usb-link-watchdog.sh \
            ./run/storage-watchdog.sh \
+           ./run/power-log.sh \
+           ./run/wifi-recovery.sh \
            ./run/waitforidle \
            ./tests/usb-link-watchdog-test.sh \
            ./tests/package-install-test.sh \

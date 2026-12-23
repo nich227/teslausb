@@ -2118,7 +2118,7 @@ run_storage_watchdog () {
   rm -f /tmp/sw-notify.calls
   (
     # the arguments are NAME=value pairs, which export takes as they are
-    # shellcheck disable=SC2163
+    # shellcheck disable=SC2163,SC2030,SC2031
     export NOTIFY_CMD="$STUBS/fake-notify" INTERVAL_SECS=0 "$@"
     trace_bash /root/bin/storage-watchdog.sh > /tmp/sw.out 2>&1
   )
@@ -2179,6 +2179,249 @@ assert_grep '^readonly PROBE_DIRS="${PROBE_DIRS:-/mutable /backingfiles}"$' /roo
 assert_grep '^readonly INTERVAL_SECS="${INTERVAL_SECS:-60}"$' /root/bin/storage-watchdog.sh "once a minute"
 assert_grep "^install_storage_watchdog /root/bin$" "$REPO/setup/pi/configure.sh" "configure.sh installs it"
 rm -rf /tmp/sw /tmp/sw.out /tmp/sw-notify.calls
+
+# ===========================================================================
+banner "installers: install_power_log and install_wifi_recovery"
+# ===========================================================================
+run_svc_installer () {
+  local fn="$1"
+  shift
+  rm -f /tmp/systemctl.calls
+  (
+    set -uo pipefail
+    # shellcheck disable=SC2163,SC2030,SC2031  # NAME=value pairs, scoped to this subshell on purpose
+    [ $# -gt 0 ] && export "$@"
+    # shellcheck disable=SC2329
+    log_progress () { echo "log: $*"; }
+    # shellcheck disable=SC2329
+    copy_script () {
+      cp "$REPO/$1" "$2/${1##*/}"
+      chmod +x "$2/${1##*/}"
+    }
+    eval "$(sed -n "/^function $fn/,/^}/p" "$REPO/setup/pi/configure.sh")"
+    "$fn" /root/bin
+  )
+}
+
+for svc in power-log:install_power_log:POWER_LOG wifi-recovery:install_wifi_recovery:WIFI_RECOVERY
+do
+  name=${svc%%:*}; rest=${svc#*:}; fn=${rest%%:*}; var=${rest#*:}
+  unit=/lib/systemd/system/$name.service
+
+  start_case "$fn installs $name.sh and a service that restarts it"
+  rm -f "$unit" "/root/bin/$name.sh"
+  if run_svc_installer "$fn" > /tmp/svc-installer.log 2>&1
+  then ok "installer exited 0"
+  else not_ok "installer exited non-zero: $(cat /tmp/svc-installer.log)"
+  fi
+  assert_file "/root/bin/$name.sh" "script installed into /root/bin"
+  if [ -x "/root/bin/$name.sh" ]
+  then ok "installed script is executable"
+  else not_ok "installed script is not executable"
+  fi
+  assert_grep "^ExecStart=/root/bin/$name.sh$" "$unit" "ExecStart points at the installed path"
+  assert_grep "^Restart=always$" "$unit" "it is restarted if it ever exits"
+  assert_grep "^WantedBy=multi-user.target$" "$unit" "it starts at boot"
+  assert_grep "systemctl enable $name.service" /tmp/systemctl.calls "and is enabled"
+  if command -v systemd-analyze > /dev/null
+  then
+    out=$(systemd-analyze verify "$unit" 2>&1)
+    if grep -q "$name" <<< "$out"
+    then not_ok "systemd-analyze complained: $out"
+    else ok "systemd accepts the unit"
+    fi
+  else
+    ok "systemd-analyze not present, skipped"
+  fi
+
+  start_case "$var=false disables and removes $name"
+  run_svc_installer "$fn" "$var=false" > /tmp/svc-installer-off.log 2>&1
+  assert_grep "disabled, skipping" /tmp/svc-installer-off.log "says why it skipped"
+  assert_no_file "$unit" "unit removed"
+  assert_no_file "/root/bin/$name.sh" "script removed"
+  assert_grep "systemctl disable $name.service" /tmp/systemctl.calls "the running service is disabled"
+  run_svc_installer "$fn" > /dev/null 2>&1
+done
+assert_grep "^install_power_log /root/bin$" "$REPO/setup/pi/configure.sh" "configure.sh installs the power log"
+assert_grep "^install_wifi_recovery /root/bin$" "$REPO/setup/pi/configure.sh" "and wifi recovery"
+
+# ===========================================================================
+banner "power log"
+# ===========================================================================
+cat > "$STUBS/fake-vcgencmd" <<'EOF'
+#!/bin/bash
+case "$1" in
+  get_throttled) echo "throttled=${FAKE_THROTTLED:-0x0}" ;;
+  measure_volts) echo "volt=1.2688V" ;;
+esac
+EOF
+chmod +x "$STUBS/fake-vcgencmd"
+run_power_log () {
+  (
+    # shellcheck disable=SC2163,SC2030,SC2031  # NAME=value pairs, scoped to this subshell on purpose
+    export VCGENCMD="$STUBS/fake-vcgencmd" TEMP_FILE=/tmp/pl/temp UPTIME_FILE=/tmp/pl/uptime \
+      LOG=/tmp/pl/power.log INTERVAL_SECS=0 "$@"
+    trace_bash /root/bin/power-log.sh > /tmp/pl.out 2>&1
+  )
+  PL_RC=$?
+}
+reset_pl () { rm -rf /tmp/pl && mkdir -p /tmp/pl && echo 55834 > /tmp/pl/temp && echo "4321.98 100.0" > /tmp/pl/uptime; }
+
+start_case "a healthy Pi gets one line a minute, after a boot marker"
+reset_pl
+run_power_log MAX_CYCLES=2
+assert_eq "$PL_RC" 0 "exits 0 once MAX_CYCLES rounds are done"
+assert_eq "$(grep -c ' boot$' /tmp/pl/power.log)" 1 "one boot marker"
+assert_eq "$(grep -c 'throttled=0x0 temp=55.8C core=1.2688V$' /tmp/pl/power.log)" 2 "two readings with no flags"
+assert_grep " up=4321s " /tmp/pl/power.log "uptime is recorded"
+
+start_case "under-voltage and throttling flags are spelled out"
+reset_pl
+run_power_log MAX_CYCLES=1 FAKE_THROTTLED=0x50005
+assert_grep "throttled=0x50005 .*\[under-voltage now,throttled now,under-voltage since boot,throttled since boot\]$" \
+  /tmp/pl/power.log "now and since-boot bits are both named"
+reset_pl
+run_power_log MAX_CYCLES=1 FAKE_THROTTLED=0x20000
+assert_grep "\[frequency capped since boot\]$" /tmp/pl/power.log "a since-boot-only flag"
+reset_pl
+run_power_log MAX_CYCLES=1 FAKE_THROTTLED=0x8
+assert_grep "\[soft temperature limit now\]$" /tmp/pl/power.log "and the soft temperature limit"
+
+start_case "readings that cannot be taken are marked, not fatal"
+reset_pl && rm -f /tmp/pl/temp /tmp/pl/uptime
+run_power_log MAX_CYCLES=1 VCGENCMD=/nonexistent
+assert_eq "$PL_RC" 0 "exits 0"
+assert_grep "up=? throttled=? temp=? core=?$" /tmp/pl/power.log "each missing value is a ?"
+
+start_case "the log is rotated once it reaches MAX_BYTES"
+reset_pl
+head -c 2000 /dev/zero | tr '\0' x > /tmp/pl/power.log
+run_power_log MAX_CYCLES=1 MAX_BYTES=1000
+assert_file /tmp/pl/power.log.1 "the full log moves to power.log.1"
+assert_eq "$(grep -c 'throttled=' /tmp/pl/power.log)" 1 "and the new reading starts a fresh log"
+
+start_case "the defaults log to /mutable once a minute"
+# shellcheck disable=SC2016  # literal source lines
+assert_grep '^readonly LOG="${LOG:-/mutable/power.log}"$' /root/bin/power-log.sh "/mutable/power.log"
+# shellcheck disable=SC2016
+assert_grep '^readonly INTERVAL_SECS="${INTERVAL_SECS:-60}"$' /root/bin/power-log.sh "every 60 s"
+rm -rf /tmp/pl /tmp/pl.out
+
+# ===========================================================================
+banner "wifi recovery"
+# ===========================================================================
+# A fake /proc holds tasks with chosen states and stacks; a fake driver dir has
+# bind/unbind files, which become FIFOs when a case needs a write to block.
+cat > "$STUBS/fake-systemctl-wr" <<'EOF'
+#!/bin/bash
+echo "$*" >> /tmp/wr/systemctl.calls
+exit "${FAKE_SYSTEMCTL_RC:-0}"
+EOF
+chmod +x "$STUBS/fake-systemctl-wr"
+reset_wr () {
+  rm -rf /tmp/wr && mkdir -p /tmp/wr/proc /tmp/wr/drv /tmp/wr/net/wlan0
+  : > /tmp/wr/drv/bind; : > /tmp/wr/drv/unbind
+}
+add_task () {  # pid state stack-text
+  mkdir -p "/tmp/wr/proc/$1"
+  echo "$1 (kworker/u21:0 x) $2 2 0 0" > "/tmp/wr/proc/$1/stat"
+  echo "$3" > "/tmp/wr/proc/$1/stack"
+}
+run_wr () {
+  (
+    # shellcheck disable=SC2163,SC2030,SC2031  # NAME=value pairs, scoped to this subshell on purpose
+    export PROC_DIR=/tmp/wr/proc DRIVER_DIR=/tmp/wr/drv NET_DIR=/tmp/wr/net \
+      SYSTEMCTL="$STUBS/fake-systemctl-wr" LOG=/tmp/wr/log STATE=/tmp/wr/last \
+      POLL_SECS=0 UNBIND_WAIT_SECS=2 WLAN_WAIT_SECS=2 "$@"
+    trace_bash /root/bin/wifi-recovery.sh > /tmp/wr/out 2>&1
+  )
+  WR_RC=$?
+}
+
+start_case "a healthy driver is left alone"
+reset_wr
+add_task 80 S "[<0>] brcmf_sdio_dataworker+0x1cc8/0x2988 [brcmfmac]"
+add_task 81 D "[<0>] xfs_buf_lock+0x40 [xfs]"
+run_wr MAX_CYCLES=5
+assert_eq "$WR_RC" 0 "exits 0"
+assert_eq "$(wc -c < /tmp/wr/drv/unbind)" 0 "nothing is unbound"
+assert_no_file /tmp/wr/log "and nothing is logged"
+assert_grep "watching for a hung wifi driver every 0s" /tmp/wr/out "says what it watches"
+
+start_case "a brcmfmac task stuck in D on every poll gets the chip reset"
+reset_wr
+add_task 80 D "[<0>] mmc_wait_for_req_done+0x70/0xa8
+[<0>] brcmf_sdiod_send_pkt+0x128/0x150 [brcmfmac]"
+run_wr MAX_CYCLES=4
+assert_eq "$(cat /tmp/wr/drv/unbind)" 3f300000.mmcnr "the SDIO host is unbound"
+assert_eq "$(cat /tmp/wr/drv/bind)" 3f300000.mmcnr "and bound again"
+assert_grep "restart ifup@wlan0.service teslausb-ap.service" /tmp/wr/systemctl.calls "the network services are restarted"
+assert_grep "wifi driver hung (tasks 80 stuck in brcmfmac)" /tmp/wr/log "the hang is logged"
+assert_grep "wlan0 is back" /tmp/wr/log "and the recovery"
+assert_eq "$(grep -c 'resetting the wifi chip' /tmp/wr/log)" 1 "it resets once, not on every later poll"
+assert_file /tmp/wr/last "the time of the reset is kept for the cooldown"
+
+start_case "a task seen stuck only briefly is not a hang"
+reset_wr
+add_task 80 D "[<0>] brcmf_sdiod_send_pkt [brcmfmac]"
+run_wr MAX_CYCLES=2
+assert_eq "$(wc -c < /tmp/wr/drv/unbind)" 0 "two polls are not enough"
+
+start_case "a second hang within the cooldown is logged and left alone"
+reset_wr
+add_task 80 D "[<0>] brcmf_sdiod_send_pkt [brcmfmac]"
+date +%s > /tmp/wr/last
+run_wr MAX_CYCLES=3
+assert_eq "$(wc -c < /tmp/wr/drv/unbind)" 0 "nothing is unbound"
+assert_grep "hung again .* within 15m of the last reset" /tmp/wr/log "says why"
+
+start_case "an unbind that blocks is abandoned, not waited on forever"
+reset_wr
+add_task 80 D "[<0>] brcmf_sdiod_send_pkt [brcmfmac]"
+rm /tmp/wr/drv/unbind && mkfifo /tmp/wr/drv/unbind
+run_wr MAX_CYCLES=3
+assert_eq "$WR_RC" 0 "the script carries on"
+assert_grep "did not finish in 2s; leaving wifi down" /tmp/wr/log "and says it gave up"
+assert_no_file /tmp/wr/systemctl.calls "no services are touched"
+
+start_case "a bind that blocks is abandoned too"
+reset_wr
+add_task 80 D "[<0>] brcmf_sdiod_send_pkt [brcmfmac]"
+rm /tmp/wr/drv/bind && mkfifo /tmp/wr/drv/bind
+run_wr MAX_CYCLES=3
+assert_grep "binding 3f300000.mmcnr again did not finish" /tmp/wr/log "says so"
+
+start_case "a chip that does not come back is reported"
+reset_wr
+add_task 80 D "[<0>] brcmf_sdiod_send_pkt [brcmfmac]"
+rmdir /tmp/wr/net/wlan0
+run_wr MAX_CYCLES=3
+assert_grep "wlan0 did not come back within 2s" /tmp/wr/log "says so"
+assert_no_file /tmp/wr/systemctl.calls "and does not restart services for nothing"
+
+start_case "a failed service restart is reported"
+reset_wr
+add_task 80 D "[<0>] brcmf_sdiod_send_pkt [brcmfmac]"
+run_wr MAX_CYCLES=3 FAKE_SYSTEMCTL_RC=1
+assert_grep "restarting ifup@wlan0.service teslausb-ap.service failed" /tmp/wr/log "says so"
+
+start_case "a garbled cooldown file does not block recovery"
+reset_wr
+add_task 80 D "[<0>] brcmf_sdiod_send_pkt [brcmfmac]"
+echo garbage > /tmp/wr/last
+run_wr MAX_CYCLES=3
+assert_grep "resetting the wifi chip" /tmp/wr/log "the reset still runs"
+
+start_case "the defaults target the Pi Zero 2 W wifi host"
+# shellcheck disable=SC2016  # literal source lines
+assert_grep '^readonly SDIO_HOST="${SDIO_HOST:-3f300000.mmcnr}"$' /root/bin/wifi-recovery.sh "3f300000.mmcnr"
+# shellcheck disable=SC2016
+assert_grep '^readonly DRIVER_DIR="${DRIVER_DIR:-/sys/bus/platform/drivers/mmc-bcm2835}"$' /root/bin/wifi-recovery.sh "bound to mmc-bcm2835"
+if grep -vE '^\s*#' /root/bin/wifi-recovery.sh | grep -qwE 'reboot|shutdown|poweroff'
+then not_ok "the script can reboot"
+else ok "and it never calls reboot"
+fi
+rm -rf /tmp/wr
 
 # ===========================================================================
 banner "watchdog against a real teslausb layout"

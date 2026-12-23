@@ -35,6 +35,8 @@ else
   TARGETS=(
     run/usb-link-watchdog.sh
     run/storage-watchdog.sh
+    run/power-log.sh
+    run/wifi-recovery.sh
     setup/pi/first-boot.sh
     dietpi/Automation_Custom_Script.sh
     dietpi/Automation_Custom_PreScript.sh

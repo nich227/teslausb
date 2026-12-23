@@ -517,6 +517,80 @@ EOF
   systemctl enable storage-watchdog.service
 }
 
+# The firmware's under-voltage and throttling flags only count since the current
+# boot, so the state that preceded a power cut is lost by the time anyone looks.
+# power-log.sh appends them, with the temperature and core voltage, to
+# /mutable/power.log once a minute and fsyncs each line.
+function install_power_log () {
+  local install_path="$1"
+
+  systemctl disable power-log.service &> /dev/null || true
+
+  if [ "${POWER_LOG:-true}" != "true" ]
+  then
+    log_progress "power log disabled, skipping"
+    rm -f /lib/systemd/system/power-log.service "$install_path/power-log.sh"
+    return 0
+  fi
+
+  log_progress "Installing power log"
+  copy_script run/power-log.sh "$install_path"
+
+  cat << EOF > /lib/systemd/system/power-log.service
+[Unit]
+Description=Record power and temperature to /mutable once a minute
+After=mutable.mount
+
+[Service]
+Type=simple
+ExecStart=$install_path/power-log.sh
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl enable power-log.service
+}
+
+# The wifi chip's SDIO bus can stop answering, which leaves the brcmfmac worker
+# stuck and the Pi without network until it loses power. wifi-recovery.sh spots
+# that from /proc and resets the chip by rebinding its SDIO host. It never
+# reboots; a hung wifi chip does not stop recording.
+function install_wifi_recovery () {
+  local install_path="$1"
+
+  systemctl disable wifi-recovery.service &> /dev/null || true
+
+  if [ "${WIFI_RECOVERY:-true}" != "true" ]
+  then
+    log_progress "wifi recovery disabled, skipping"
+    rm -f /lib/systemd/system/wifi-recovery.service "$install_path/wifi-recovery.sh"
+    return 0
+  fi
+
+  log_progress "Installing wifi recovery"
+  copy_script run/wifi-recovery.sh "$install_path"
+
+  cat << EOF > /lib/systemd/system/wifi-recovery.service
+[Unit]
+Description=Reset the wifi chip when its driver hangs
+After=mutable.mount network.target
+
+[Service]
+Type=simple
+ExecStart=$install_path/wifi-recovery.sh
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl enable wifi-recovery.service
+}
+
 function install_archive_scripts () {
   local install_path="$1"
   local archive_module="$2"
@@ -999,4 +1073,6 @@ systemctl enable teslausb.service
 install_usb_link_watchdog /root/bin
 install_hardware_watchdog
 install_storage_watchdog /root/bin
+install_power_log /root/bin
+install_wifi_recovery /root/bin
 install_sentry_keeper /root/bin
