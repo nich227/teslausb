@@ -1561,8 +1561,9 @@ rsync_archive_env () {
   mkdir -p /tmp/rsync-args /tmp/clips
   cat > "$STUBS/rsync" << 'STUB'
 #!/bin/bash
-# record the destination, which is always the last argument
+# record the destination, which is always the last argument, and the full call
 printf '%s\n' "${!#}" >> /tmp/rsync-args/dest
+printf '%s\n' "$*" >> /tmp/rsync-args/argv
 exit 0
 STUB
   chmod +x "$STUBS/rsync"
@@ -1598,6 +1599,24 @@ rm -f /tmp/archive-rsync-cmd.log
 RSYNC_USER=archiver RSYNC_SERVER=nas RSYNC_PATH=/srv/teslausb run_archive_clips
 assert_grep "^archiver@nas:/srv/teslausb$" /tmp/rsync-args/dest "passed through"
 assert_no_file /tmp/archive-rsync-cmd.log "and nothing is logged about it"
+assert_no_grep "--bwlimit" /tmp/rsync-args/argv "with no RSYNC_BWLIMIT the upload is not capped"
+
+start_case "RSYNC_BWLIMIT caps the upload"
+rsync_archive_env
+RSYNC_USER=archiver RSYNC_SERVER=nas RSYNC_PATH=/srv/teslausb RSYNC_BWLIMIT=800 run_archive_clips
+assert_equals "0" "$ARCHIVE_RC" "succeeds"
+assert_grep " --bwlimit=800 " /tmp/rsync-args/argv "rsync is given --bwlimit=800"
+rsync_archive_env
+RSYNC_USER=archiver RSYNC_SERVER=nas RSYNC_PATH=/srv/teslausb RSYNC_BWLIMIT=2M run_archive_clips
+assert_grep " --bwlimit=2M " /tmp/rsync-args/argv "a unit suffix is passed through"
+
+start_case "an RSYNC_BWLIMIT that is not a rate is ignored, and said so"
+rsync_archive_env
+rm -f /tmp/archive-rsync-cmd.log
+RSYNC_USER=archiver RSYNC_SERVER=nas RSYNC_PATH=/srv/teslausb RSYNC_BWLIMIT='800 KB/s' run_archive_clips
+assert_equals "0" "$ARCHIVE_RC" "archiving still succeeds"
+assert_no_grep "--bwlimit" /tmp/rsync-args/argv "no cap is passed"
+assert_grep "RSYNC_BWLIMIT is '800 KB/s', which is not a rate" /tmp/archive-rsync-cmd.log "the log says why"
 
 start_case "every pair of arguments is archived"
 rsync_archive_env

@@ -72,6 +72,9 @@ export SHARE_PASSWORD='password'
 # Quote the path if it contains spaces, and do not escape them: modern rsync treats a
 # backslash as part of the name rather than as an escape.
 #export RSYNC_PATH='path_on_server'
+# Cap the upload rate, which lightens the load on the Pi's wifi chip during a long
+# archive. A plain number is KiB/s; K, M or G may follow it. Unset means no cap.
+#export RSYNC_BWLIMIT=800
 
 # Variables for rclone archiving
 # If you are using rclone to archive to a local (non-cloud) server,
